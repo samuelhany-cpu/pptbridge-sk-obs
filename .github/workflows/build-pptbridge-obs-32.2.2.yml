@@ -1,7 +1,7 @@
 # Adapted from upstream PPTBridge SK's Windows QA workflow (GPL-2.0-or-later / MIT).
 # Upstream: https://github.com/srdjankotarlic/pptbridge-sk-obs
 # This is a reproducible, unofficial personal source build, not the paid installer release.
-name: Build PPTBridge Aspect Fix - OBS 32.2.2 Windows x64
+name: Build PPTBridge Aspect and Installer Fix - OBS 32.2.2 Windows x64
 
 on:
   workflow_dispatch:
@@ -10,6 +10,7 @@ on:
     paths:
       - '.github/workflows/build-pptbridge-obs-32.2.2.yml'
       - 'native-plugin/src/**'
+      - 'native-plugin/windows-package/**'
       - 'qa/obs-slide-aspect-runtime-smoke.mjs'
 
 permissions:
@@ -99,7 +100,7 @@ jobs:
           $project = Get-Content native-plugin/CMakeLists.txt -Raw
           if ($project -notmatch 'project\(pptbridge-obs-native VERSION ([\d.]+) ') { throw 'Cannot read PPTBridge version' }
           $version = $Matches[1]
-          powershell.exe -NoProfile -File native-plugin/scripts/make-windows-release.ps1 -Version $version -BuildDir (Join-Path $PWD 'build-win') -OutputDir (Join-Path $PWD 'packages') -PackageName "pptbridge-obs-unofficial-windows-x64-v$version-aspectfix1-obs-32.2.2"
+          powershell.exe -NoProfile -File native-plugin/scripts/make-windows-release.ps1 -Version $version -BuildDir (Join-Path $PWD 'build-win') -OutputDir (Join-Path $PWD 'packages') -PackageName "pptbridge-obs-unofficial-windows-x64-v$version-aspectfix1-installerfix1-obs-32.2.2"
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
           $zip = Get-ChildItem -Path packages -Filter '*.zip' | Select-Object -First 1
           $checksum = Get-Content -LiteralPath ($zip.FullName + '.sha256') -Raw
@@ -113,7 +114,24 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Windows install attempt $attempt failed" }
           }
           $dll = 'obs-plugins/64bit/pptbridge-obs.dll'
-          if ((Get-FileHash (Join-Path $extracted $dll)).Hash -ne (Get-FileHash (Join-Path $env:OBS_RUNTIME $dll)).Hash) { throw 'Installed DLL mismatch' }
+          $installedHash = (Get-FileHash (Join-Path $env:OBS_RUNTIME $dll)).Hash
+          if ((Get-FileHash (Join-Path $extracted $dll)).Hash -ne $installedHash) { throw 'Installed DLL mismatch' }
+
+          # Ensure the batch installer is independent of temporary PowerShell
+          # files and fails without modifying a working installation.
+          $launcher = Get-Content -LiteralPath $installer -Raw
+          if ($launcher -match '(?i)powershell\.exe|\.ps1|\$env:TEMP') { throw 'Installer still uses the old temporary-script bootstrap' }
+          $badRoot = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'invalid OBS folder') -Force
+          & $installer $badRoot.FullName --no-pause
+          if ($LASTEXITCODE -eq 0) { throw 'Installer accepted an invalid OBS root' }
+          $incomplete = Join-Path $env:RUNNER_TEMP 'incomplete plugin installer'
+          Copy-Item -LiteralPath $extracted -Destination $incomplete -Recurse
+          Remove-Item -LiteralPath (Join-Path $incomplete 'data/obs-plugins/pptbridge-obs/locale/en-GB.ini')
+          & (Join-Path $incomplete 'INSTALL.cmd') $env:OBS_RUNTIME --no-pause
+          if ($LASTEXITCODE -eq 0) { throw 'Installer accepted incomplete plugin data' }
+          if ((Get-FileHash (Join-Path $env:OBS_RUNTIME $dll)).Hash -ne $installedHash) { throw 'Failed install changed the working plugin' }
+          if (!(Test-Path -LiteralPath (Join-Path $env:OBS_RUNTIME 'data/obs-plugins/pptbridge-obs/locale/en-GB.ini'))) { throw 'Failed install removed working locale' }
+          Write-Host 'No-temp-script batch installer, double installation, invalid root, missing locale and preservation of working plugin: PASS'
           $obsSmoke = Get-ChildItem -Recurse -File build-win -Filter 'pptbridge-windows-obs-smoke.exe' | Select-Object -First 1
           # OBS 33 resolves plugin dependencies from the application's own
           # directory instead of PATH. Match the normal OBS executable layout.
@@ -199,7 +217,7 @@ jobs:
             "Test runtime: OBS Studio $env:OBS_VERSION (Windows x64)"
             "OBS runtime zip SHA256: $env:OBS_SHA256"
             'OBS compatibility headers: 32.0.2 (upstream QA baseline).'
-            'CI checks: compile, PDF smoke, invalid PDF, ZIP hash, installation, OBS module load, native source sizing, fixed canvas toggle, pixel edge coverage and PDF navigation.'
+            'CI checks: compile, PDF smoke, invalid PDF, ZIP hash, no-temp-script installer, repeat installation, invalid root, missing locale, OBS module load, native source sizing, fixed canvas toggle, pixel edge coverage and PDF navigation.'
             'Desktop PowerPoint live mode requires a manual acceptance test on the actual production PC.'
             'Do not use an untested build during a live service.'
             'Upstream source and licenses are contained in pptbridge-corresponding-source.zip.'
@@ -207,7 +225,7 @@ jobs:
       - name: Upload installer, checksum and corresponding source
         uses: actions/upload-artifact@v4
         with:
-          name: PPTBridge-unofficial-aspectfix1-OBS-32.2.2-Windows-x64
+          name: PPTBridge-unofficial-aspectfix1-installerfix1-OBS-32.2.2-Windows-x64
           path: |
             packages/pptbridge-obs-unofficial-*.zip
             packages/pptbridge-obs-unofficial-*.zip.sha256

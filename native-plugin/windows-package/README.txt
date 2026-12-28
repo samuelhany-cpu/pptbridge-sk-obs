@@ -1,5 +1,5 @@
 PPTBridge SK for OBS - Windows x64
-Version: v0.5.10
+Version: v0.5.14 (unofficial aspect fix + installer fix)
 
 INSTALL IN A FEW CLICKS
 
@@ -7,7 +7,8 @@ INSTALL IN A FEW CLICKS
 2. Right-click the downloaded ZIP and choose Extract All.
 3. Open the extracted folder.
 4. Double-click INSTALL.cmd.
-5. Allow administrator permission if Windows asks.
+5. If the install reports access denied in Program Files, right-click
+   INSTALL.cmd and select Run as administrator.
 6. Start OBS Studio.
 
 The installer finds a normal OBS installation automatically. For portable OBS
@@ -15,8 +16,18 @@ or a custom installation, run:
 
 INSTALL.cmd "D:\Path\To\obs-studio"
 
-Re-running the installer is safe. New files are verified before the active
-plugin is replaced, and the previous plugin is restored if installation fails.
+The installer uses normal Windows batch file operations and verifies the DLL
+and both locale files byte-for-byte before and after replacement. It no longer
+creates or executes a temporary PowerShell script. Re-running it is safe; the
+previous plugin is restored if activation fails. Keep OBS closed during setup.
+
+MANUAL INSTALLATION
+
+If you cannot run the installer, close OBS, extract this ZIP completely,
+and copy the obs-plugins and data folders into the OBS installation directory.
+Merge only the included PPTBridge plugin files. Do not delete scene collections
+or disable Windows security software. For an approved installation into Program
+Files, Windows may require administrator permission for file copying.
 
 FIRST PRESENTATION
 
@@ -49,6 +60,9 @@ MULTIPLE PRESENTATIONS
 
 LIVE PRODUCTION BEHAVIOR
 
+- Slide Output Size defaults to Match Presentation Aspect (no internal padding).
+- Live Capture Edge Trim is available for residual borders in PowerPoint capture.
+- Fixed 1920 x 1080 remains available for a deliberately fixed 16:9 canvas.
 - Resizing or moving the PowerPoint window does not change the OBS source size
   when Lock OBS Output Size is selected.
 - PowerPoint menus, desktop, window borders, and scrollbars are removed from the
