@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -1732,6 +1733,7 @@ function Remove-PPTBridgeStaleGenerationDirs([string]$CacheDir, [string]$Prefix)
   }
 }
 
+function Invoke-PPTBridgeMode([string]$Mode, [string]$PptxPath, [string]$CacheDir, [int]$TargetSlide) {
 switch ($Mode) {
   "export" {
     if ([string]::IsNullOrWhiteSpace($PptxPath) -or [string]::IsNullOrWhiteSpace($CacheDir)) {
@@ -1974,6 +1976,32 @@ switch ($Mode) {
     throw "Unsupported PPTBridge mode: $Mode"
   }
 }
+}
+
+if ($Mode -eq "live-worker") {
+  # One STA PowerShell process for all live operations. Each request is self-contained
+  # and re-resolves the exact presentation path; no active-window/focus dependency.
+  [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+  [Console]::WriteLine("PPTBRIDGE_WORKER_READY")
+  [Console]::Out.Flush()
+  while ($null -ne ($request = [Console]::ReadLine())) {
+    try {
+      $parts = $request -split '\|', 3
+      if ($parts.Count -ne 3 -or $parts[0] -notin @("live-start", "live-state", "live-stop", "next", "previous", "first", "last", "goto")) {
+        throw "Invalid live worker request."
+      }
+      Invoke-PPTBridgeMode $parts[0] $parts[2] "" ([int]$parts[1]) |
+        ForEach-Object { [Console]::WriteLine([string]$_) }
+      [Console]::WriteLine("PPTBRIDGE_WORKER_END|0")
+    } catch {
+      [Console]::WriteLine("ERROR|" + (Escape-PPTBridgeValue $_.Exception.Message))
+      [Console]::WriteLine("PPTBRIDGE_WORKER_END|1")
+    }
+    [Console]::Out.Flush()
+  }
+} else {
+  Invoke-PPTBridgeMode $Mode $PptxPath $CacheDir $TargetSlide
+}
 )POWERSHELL";
   return script;
 }
@@ -1990,6 +2018,166 @@ fs::path EnsurePowerShellScript()
   return script_path;
 }
 
+// Accessed only while holding PowerPointAutomationMutex. The worker receives one
+// command at a time and remains alive between polls and navigation requests.
+class LivePowerShellWorker {
+public:
+  enum class Result { NotSent, Complete, Uncertain };
+
+  ~LivePowerShellWorker() { Reset(); }
+
+  Result Run(const fs::path &script_path, const std::wstring &mode,
+             const std::wstring &path, int target, DWORD timeout_ms,
+             std::string &output, int &exit_code)
+  {
+    output.clear();
+    exit_code = -1;
+    const std::string request = WideToUtf8(mode) + "|" + std::to_string(std::max(1, target)) +
+      "|" + WideToUtf8(path) + "\n";
+    // Windows paths cannot contain line breaks or the pipe delimiter. Keep a
+    // request within the stdin pipe buffer, even if the helper becomes stuck.
+    if (request.size() > 4096 || path.find_first_of(L"|\r\n") != std::wstring::npos) {
+      return Result::NotSent;
+    }
+    if (process_ && WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) {
+      Reset();
+    }
+    if (!process_) {
+      if (std::chrono::steady_clock::now() < retry_after_) {
+        return Result::NotSent;
+      }
+      if (!Start(script_path)) {
+        retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        blog(LOG_WARNING, "[PPTBridge SK] Live worker could not start; using compatibility automation.");
+        return Result::NotSent;
+      }
+      blog(LOG_INFO, "[PPTBridge SK] Reusable PowerPoint live automation worker ready.");
+    }
+
+    DWORD written = 0;
+    if (!WriteFile(input_, request.data(), static_cast<DWORD>(request.size()), &written, nullptr) ||
+        written != request.size()) {
+      output = "Live worker request delivery failed; command was not replayed.";
+      Reset();
+      return Result::Uncertain;
+    }
+
+    std::string line;
+    const ULONGLONG start = GetTickCount64();
+    while (ReadLine(line, start, timeout_ms)) {
+      if (line == "PPTBRIDGE_WORKER_END|0" || line == "PPTBRIDGE_WORKER_END|1") {
+        exit_code = line.back() == '0' ? 0 : 1;
+        return Result::Complete;
+      }
+      output += line + "\n";
+      if (output.size() > 1024 * 1024) {
+        break;
+      }
+    }
+    // The command might already have reached PowerPoint. Never replay Next,
+    // Previous, or any other action after an ambiguous transport failure.
+    output += "\nLive worker response failed or timed out; command was not replayed.";
+    Reset();
+    return Result::Uncertain;
+  }
+
+private:
+  bool Start(const fs::path &script_path)
+  {
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE child_input = nullptr, child_output = nullptr;
+    const bool pipes_ready =
+      CreatePipe(&child_input, &input_, &sa, 8192) &&
+      CreatePipe(&output_, &child_output, &sa, 8192) &&
+      SetHandleInformation(input_, HANDLE_FLAG_INHERIT, 0) &&
+      SetHandleInformation(output_, HANDLE_FLAG_INHERIT, 0);
+    BOOL created = FALSE;
+    if (pipes_ready) {
+      STARTUPINFOW startup = {};
+      startup.cb = sizeof(startup);
+      startup.dwFlags = STARTF_USESTDHANDLES;
+      startup.hStdInput = child_input;
+      startup.hStdOutput = child_output;
+      startup.hStdError = child_output;
+      PROCESS_INFORMATION info = {};
+      auto cmd = BuildCommandLine({
+        WindowsPowerShellPath(), L"-NoLogo", L"-NoProfile", L"-NonInteractive",
+        L"-STA", L"-ExecutionPolicy", L"Bypass", L"-File", script_path.wstring(),
+        L"-Mode", L"live-worker"});
+      std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+      mutable_cmd.push_back(L'\0');
+      created = CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info);
+      if (created) {
+        process_ = info.hProcess;
+        CloseHandle(info.hThread);
+      }
+    }
+    if (child_input) CloseHandle(child_input);
+    if (child_output) CloseHandle(child_output);
+    if (created) {
+      std::string line;
+      const ULONGLONG start = GetTickCount64();
+      while (ReadLine(line, start, 10000)) {
+        if (line == "PPTBRIDGE_WORKER_READY") return true;
+      }
+    }
+    Reset();
+    return false;
+  }
+
+  bool ReadLine(std::string &line, ULONGLONG start, DWORD timeout_ms)
+  {
+    while (GetTickCount64() - start < timeout_ms) {
+      const auto newline = buffered_.find('\n');
+      if (newline != std::string::npos) {
+        line = buffered_.substr(0, newline);
+        buffered_.erase(0, newline + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        return true;
+      }
+      DWORD available = 0;
+      if (!PeekNamedPipe(output_, nullptr, 0, nullptr, &available, nullptr)) return false;
+      if (available > 0) {
+        char buf[4096];
+        DWORD read = 0;
+        if (!ReadFile(output_, buf, std::min<DWORD>(available, sizeof(buf)), &read, nullptr) || !read) {
+          return false;
+        }
+        buffered_.append(buf, read);
+        if (buffered_.size() > 1024 * 1024) return false;
+      } else if (WaitForSingleObject(process_, 2) != WAIT_TIMEOUT) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  void Reset()
+  {
+    if (input_) CloseHandle(input_);
+    if (output_) CloseHandle(output_);
+    if (process_) {
+      // Close stdin first so an idle worker exits normally. Terminate a broken
+      // worker, not PowerPoint itself; a subsequent request may start a new one.
+      if (WaitForSingleObject(process_, 50) == WAIT_TIMEOUT) {
+        TerminateProcess(process_, 1);
+      }
+      CloseHandle(process_);
+    }
+    input_ = output_ = process_ = nullptr;
+    buffered_.clear();
+  }
+
+  HANDLE process_ = nullptr;
+  HANDLE input_ = nullptr;
+  HANDLE output_ = nullptr;
+  std::string buffered_;
+  std::chrono::steady_clock::time_point retry_after_{};
+};
+
 bool RunPowerShellMode(
   const std::wstring &mode,
   const std::wstring &pptx_path,
@@ -2000,7 +2188,22 @@ bool RunPowerShellMode(
   bool skip_embedded_media = false)
 {
   std::lock_guard<std::mutex> automation_lock(PowerPointAutomationMutex());
-  const auto script_path = EnsurePowerShellScript();
+  DWORD timeout_ms = kLiveCommandProcessTimeoutMs;
+  if (mode == L"export") timeout_ms = kExportProcessTimeoutMs;
+  else if (mode == L"live-start") timeout_ms = kLiveStartProcessTimeoutMs;
+  else if (mode == L"live-stop") timeout_ms = kLiveStopProcessTimeoutMs;
+
+  // Live start warms the worker before the first hotkey. Cache the script path
+  // so 4-Hz status polling does not rebuild/read the embedded script every time.
+  static const fs::path script_path = EnsurePowerShellScript();
+  if (mode != L"export") {
+    static LivePowerShellWorker worker;
+    const auto result = worker.Run(script_path, mode, pptx_path, target_slide, timeout_ms, out_stdout, out_exit_code);
+    if (result != LivePowerShellWorker::Result::NotSent) {
+      return result == LivePowerShellWorker::Result::Complete;
+    }
+    // If no request was sent, the existing one-shot mode remains safe.
+  }
   std::vector<std::wstring> args = {
     WindowsPowerShellPath(),
     L"-NoLogo",
@@ -2026,14 +2229,6 @@ bool RunPowerShellMode(
     args.push_back(std::to_wstring(target_slide));
   }
 
-  DWORD timeout_ms = kLiveCommandProcessTimeoutMs;
-  if (mode == L"export") {
-    timeout_ms = kExportProcessTimeoutMs;
-  } else if (mode == L"live-start") {
-    timeout_ms = kLiveStartProcessTimeoutMs;
-  } else if (mode == L"live-stop") {
-    timeout_ms = kLiveStopProcessTimeoutMs;
-  }
   if (skip_embedded_media) {
     args.push_back(L"-SkipEmbeddedMedia");
   }
@@ -2697,6 +2892,14 @@ struct PresentationDocument::Impl {
   std::chrono::steady_clock::time_point timer_started_at = std::chrono::steady_clock::time_point::min();
   std::chrono::steady_clock::time_point live_last_sync = std::chrono::steady_clock::time_point::min();
   bool live_sync_inflight = false;
+  struct LiveCommand {
+    std::wstring mode;
+    int target_slide;
+    uint64_t generation;
+    std::chrono::steady_clock::time_point queued_at;
+  };
+  std::deque<LiveCommand> live_commands;
+  bool live_command_worker_running = false;
 };
 
 PresentationDocument::PresentationDocument(std::string pptx_path)
@@ -2962,7 +3165,8 @@ void PresentationDocument::SyncLiveStateAsync()
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->live_enabled || !impl_->live_start_requested ||
-        (!impl_->loaded && !impl_->live_ready) || impl_->live_sync_inflight) {
+        (!impl_->loaded && !impl_->live_ready) || impl_->live_sync_inflight ||
+        impl_->live_command_worker_running) {
       return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -2981,24 +3185,26 @@ void PresentationDocument::SyncLiveStateAsync()
     std::string output;
     int exit_code = -1;
 
+    // If a navigation key was queued while this poll waited for automation,
+    // skip it. Retain the script lock through state publication to prevent a
+    // delayed poll from overwriting a newer navigation snapshot.
+    std::lock_guard<std::mutex> script_lock(self->impl_->script_mutex);
     {
-      std::lock_guard<std::mutex> script_lock(self->impl_->script_mutex);
-      {
-        std::lock_guard<std::mutex> lock(self->impl_->mutex);
-        if (!self->impl_->live_enabled || !self->impl_->live_start_requested ||
-            self->impl_->live_request_generation != request_generation) {
-          self->impl_->live_sync_inflight = false;
-          return;
-        }
+      std::lock_guard<std::mutex> lock(self->impl_->mutex);
+      if (!self->impl_->live_enabled || !self->impl_->live_start_requested ||
+          self->impl_->live_request_generation != request_generation ||
+          self->impl_->live_command_worker_running) {
+        self->impl_->live_sync_inflight = false;
+        return;
       }
-      RunPowerShellMode(
-        L"live-state",
-        Utf8ToWide(self->impl_->path),
-        self->impl_->cache_root.wstring(),
-        0,
-        output,
-        exit_code);
     }
+    RunPowerShellMode(
+      L"live-state",
+      Utf8ToWide(self->impl_->path),
+      self->impl_->cache_root.wstring(),
+      0,
+      output,
+      exit_code);
 
     const bool parsed = exit_code == 0 && ParseLiveSnapshot(output, snapshot, error);
     std::lock_guard<std::mutex> lock(self->impl_->mutex);
@@ -3154,71 +3360,96 @@ void PresentationDocument::RunLivePowerPointCommandAsync(
     }
   }
 
-  uint64_t request_generation = 0;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->live_enabled || !impl_->live_ready || !impl_->live_start_requested) {
       return;
     }
-    request_generation = impl_->live_request_generation;
     if (clear_black && impl_->black_screen) {
       impl_->black_screen = false;
       impl_->state_version += 1;
     }
-  }
-
-  auto self = shared_from_this();
-  std::thread([self, mode, target_slide, request_generation]() {
-    std::string output;
-    int exit_code = -1;
-    LiveSnapshot snapshot;
-    std::string error;
-
-    {
-      std::lock_guard<std::mutex> script_lock(self->impl_->script_mutex);
-      {
-        std::lock_guard<std::mutex> lock(self->impl_->mutex);
-        if (!self->impl_->live_enabled || !self->impl_->live_start_requested ||
-            self->impl_->live_request_generation != request_generation) {
-          return;
-        }
-      }
-      RunPowerShellMode(
-        mode,
-        Utf8ToWide(self->impl_->path),
-        self->impl_->cache_root.wstring(),
-        target_slide,
-        output,
-        exit_code);
-    }
-
-    const bool ok = exit_code == 0 && ParseLiveSnapshot(output, snapshot, error) && snapshot.running;
-    std::lock_guard<std::mutex> lock(self->impl_->mutex);
-    if (!self->impl_->live_enabled || !self->impl_->live_start_requested ||
-        self->impl_->live_request_generation != request_generation) {
+    impl_->live_commands.push_back({
+      std::move(mode), target_slide, impl_->live_request_generation, std::chrono::steady_clock::now()});
+    if (impl_->live_command_worker_running) {
       return;
     }
+    impl_->live_command_worker_running = true;
+  }
 
-    if (ok) {
-      if (snapshot.slide_count > 0) {
-        const auto next_index = std::min(
-          snapshot.current_slide > 0 ? snapshot.current_slide - 1 : size_t{0},
-          snapshot.slide_count - 1);
-        self->impl_->current_index = next_index;
+  // One FIFO drain per deck, rather than a detached racing thread per key.
+  // Repeated presses are not coalesced: they may be separate animation builds.
+  auto self = shared_from_this();
+  std::thread([self]() {
+    for (;;) {
+      std::lock_guard<std::mutex> script_lock(self->impl_->script_mutex);
+      Impl::LiveCommand command;
+      {
+        std::lock_guard<std::mutex> lock(self->impl_->mutex);
+        if (self->impl_->live_commands.empty()) {
+          self->impl_->live_command_worker_running = false;
+          return;
+        }
+        command = std::move(self->impl_->live_commands.front());
+        self->impl_->live_commands.pop_front();
+        if (!self->impl_->live_enabled || !self->impl_->live_start_requested ||
+            self->impl_->live_request_generation != command.generation) {
+          continue;
+        }
       }
-      self->impl_->live_ready = true;
-      self->impl_->ApplyLiveWindow(snapshot);
-      if (snapshot.slide_aspect_ratio >= 0.2 && snapshot.slide_aspect_ratio <= 10.0) {
-        self->impl_->slide_aspect_ratio = snapshot.slide_aspect_ratio;
+
+      std::string output;
+      int exit_code = -1;
+      LiveSnapshot snapshot;
+      std::string error;
+      const auto started = std::chrono::steady_clock::now();
+      RunPowerShellMode(
+        command.mode,
+        Utf8ToWide(self->impl_->path),
+        self->impl_->cache_root.wstring(),
+        command.target_slide,
+        output,
+        exit_code);
+      const bool parsed = exit_code == 0 && ParseLiveSnapshot(output, snapshot, error);
+      const auto completed = std::chrono::steady_clock::now();
+      blog(LOG_INFO, "[PPTBridge SK] Live %s: queue=%lld ms, automation=%lld ms, total=%lld ms",
+        WideToUtf8(command.mode).c_str(),
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(started - command.queued_at).count()),
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(completed - started).count()),
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(completed - command.queued_at).count()));
+      std::lock_guard<std::mutex> lock(self->impl_->mutex);
+      if (!self->impl_->live_enabled || !self->impl_->live_start_requested ||
+          self->impl_->live_request_generation != command.generation) {
+        continue;
       }
-      self->impl_->last_error.clear();
-      self->impl_->current_media_triggered = false;
-    } else {
-      self->impl_->live_ready = false;
-      self->impl_->ClearLiveWindow();
-      self->impl_->last_error = LiveRecoveryErrorMessage(!error.empty() ? error : output);
+
+      if (parsed && snapshot.running) {
+        if (snapshot.slide_count > 0) {
+          const auto next_index = std::min(
+            snapshot.current_slide > 0 ? snapshot.current_slide - 1 : size_t{0},
+            snapshot.slide_count - 1);
+          self->impl_->current_index = next_index;
+        }
+        self->impl_->live_ready = true;
+        self->impl_->ApplyLiveWindow(snapshot);
+        if (snapshot.slide_aspect_ratio >= 0.2 && snapshot.slide_aspect_ratio <= 10.0) {
+          self->impl_->slide_aspect_ratio = snapshot.slide_aspect_ratio;
+        }
+        self->impl_->last_error.clear();
+        self->impl_->current_media_triggered = false;
+        self->impl_->live_last_sync = completed;
+      } else {
+        // A lost reply does not prove the slideshow closed. Keep the existing
+        // capture until the next status poll confirms whether it is running.
+        if (parsed && !snapshot.running) {
+          self->impl_->live_ready = false;
+          self->impl_->ClearLiveWindow();
+        }
+        self->impl_->last_error = LiveRecoveryErrorMessage(!error.empty() ? error : output);
+        blog(LOG_WARNING, "[PPTBridge SK] Live navigation failed: %s", self->impl_->last_error.c_str());
+      }
+      self->impl_->state_version += 1;
     }
-    self->impl_->state_version += 1;
   }).detach();
 }
 
@@ -3227,7 +3458,7 @@ void PresentationDocument::Next()
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->live_enabled && impl_->live_ready) {
-      // The PowerShell command guards the final slide so PowerPoint never exits the show.
+      // The live command guards the final slide so PowerPoint never exits the show.
     } else {
       const bool has_media_on_current =
         impl_->current_index < impl_->media_by_slide.size() && !impl_->media_by_slide[impl_->current_index].empty();

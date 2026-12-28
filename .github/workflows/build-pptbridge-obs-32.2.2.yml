@@ -1,7 +1,7 @@
 # Adapted from upstream PPTBridge SK's Windows QA workflow (GPL-2.0-or-later / MIT).
 # Upstream: https://github.com/srdjankotarlic/pptbridge-sk-obs
 # This is a reproducible, unofficial personal source build, not the paid installer release.
-name: Build PPTBridge Aspect and Installer Fix - OBS 32.2.2 Windows x64
+name: Build PPTBridge Low-Latency Live Navigation - OBS 32.2.2 Windows x64
 
 on:
   workflow_dispatch:
@@ -12,6 +12,7 @@ on:
       - 'native-plugin/src/**'
       - 'native-plugin/windows-package/**'
       - 'qa/obs-slide-aspect-runtime-smoke.mjs'
+      - 'qa/windows-live-worker-smoke.mjs'
 
 permissions:
   contents: read
@@ -68,6 +69,9 @@ jobs:
           cmake -S native-plugin -B build-win -A x64 "-DOBS_SOURCE_DIR=$env:OBS_HEADERS" "-DOBS_APP_DIR=$env:OBS_RUNTIME" "-DOBS_LIBRARY_DIR=$env:OBS_IMPORTS" -DPPTBRIDGE_BUILD_WINDOWS_PDF_SMOKE=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-win --config Release --parallel
+      - name: Test reusable PowerPoint live worker protocol (mock Office)
+        shell: pwsh
+        run: node qa/windows-live-worker-smoke.mjs
       - name: Run Windows PDF and USB installer checks
         shell: pwsh
         run: |
@@ -100,7 +104,7 @@ jobs:
           $project = Get-Content native-plugin/CMakeLists.txt -Raw
           if ($project -notmatch 'project\(pptbridge-obs-native VERSION ([\d.]+) ') { throw 'Cannot read PPTBridge version' }
           $version = $Matches[1]
-          powershell.exe -NoProfile -File native-plugin/scripts/make-windows-release.ps1 -Version $version -BuildDir (Join-Path $PWD 'build-win') -OutputDir (Join-Path $PWD 'packages') -PackageName "pptbridge-obs-unofficial-windows-x64-v$version-aspectfix1-installerfix1-obs-32.2.2"
+          powershell.exe -NoProfile -File native-plugin/scripts/make-windows-release.ps1 -Version $version -BuildDir (Join-Path $PWD 'build-win') -OutputDir (Join-Path $PWD 'packages') -PackageName "pptbridge-obs-unofficial-windows-x64-v$version-aspectfix1-installerfix1-latencyfix1-obs-32.2.2"
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
           $zip = Get-ChildItem -Path packages -Filter '*.zip' | Select-Object -First 1
           $checksum = Get-Content -LiteralPath ($zip.FullName + '.sha256') -Raw
@@ -217,7 +221,7 @@ jobs:
             "Test runtime: OBS Studio $env:OBS_VERSION (Windows x64)"
             "OBS runtime zip SHA256: $env:OBS_SHA256"
             'OBS compatibility headers: 32.0.2 (upstream QA baseline).'
-            'CI checks: compile, PDF smoke, invalid PDF, ZIP hash, no-temp-script installer, repeat installation, invalid root, missing locale, OBS module load, native source sizing, fixed canvas toggle, pixel edge coverage and PDF navigation.'
+            'CI checks: compile, reusable live worker protocol with mock PowerPoint, PDF smoke, invalid PDF, ZIP hash, no-temp-script installer, repeat installation, invalid root, missing locale, OBS module load, native source sizing, fixed canvas toggle, pixel edge coverage and PDF navigation.'
             'Desktop PowerPoint live mode requires a manual acceptance test on the actual production PC.'
             'Do not use an untested build during a live service.'
             'Upstream source and licenses are contained in pptbridge-corresponding-source.zip.'
@@ -225,7 +229,7 @@ jobs:
       - name: Upload installer, checksum and corresponding source
         uses: actions/upload-artifact@v4
         with:
-          name: PPTBridge-unofficial-aspectfix1-installerfix1-OBS-32.2.2-Windows-x64
+          name: PPTBridge-unofficial-aspectfix1-installerfix1-latencyfix1-OBS-32.2.2-Windows-x64
           path: |
             packages/pptbridge-obs-unofficial-*.zip
             packages/pptbridge-obs-unofficial-*.zip.sha256
