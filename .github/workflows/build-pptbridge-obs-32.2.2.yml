@@ -1,7 +1,7 @@
 # Adapted from upstream PPTBridge SK's Windows QA workflow (GPL-2.0-or-later / MIT).
 # Upstream: https://github.com/srdjankotarlic/pptbridge-sk-obs
 # This is a reproducible, unofficial personal source build, not the paid installer release.
-name: Build PPTBridge - OBS 32.2.2 Windows x64
+name: Build PPTBridge Aspect Fix - OBS 32.2.2 Windows x64
 
 on:
   workflow_dispatch:
@@ -9,6 +9,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/build-pptbridge-obs-32.2.2.yml'
+      - 'native-plugin/src/**'
+      - 'qa/obs-slide-aspect-runtime-smoke.mjs'
 
 permissions:
   contents: read
@@ -20,14 +22,14 @@ jobs:
     env:
       OBS_VERSION: '32.2.2'
       OBS_SHA256: '4d6e40e3ab155f56b30de517380566a206d74b63cdf5ad49aa596924768f97e1'
-      UPSTREAM_REF: '860da783966d493a5d17c21c20187db87d89a3a2'
+      SOURCE_REF: ${{ github.sha }}
+      BASE_UPSTREAM_REF: '860da783966d493a5d17c21c20187db87d89a3a2'
 
     steps:
-      - name: Check out pinned public plugin source
+      - name: Check out exact fork revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: srdjankotarlic/pptbridge-sk-obs
-          ref: ${{ env.UPSTREAM_REF }}
+          ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
       - name: Prepare OBS headers, runtime and import libraries
         shell: pwsh
@@ -73,11 +75,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
           from reportlab.pdfgen.canvas import Canvas
-          pdf = Canvas("slides.pdf")
-          for page in range(3):
-              pdf.drawString(72, 720, f"PPTBridge PDF smoke {page + 1}")
-              pdf.showPage()
-          pdf.save()
+          for filename, width, height in [("slides.pdf", 960, 720), ("portrait.pdf", 720, 960), ("wide.pdf", 1280, 720)]:
+              pdf = Canvas(filename, pagesize=(width, height))
+              for page in range(3):
+                  pdf.setFillColorRGB(1, 1, 1)
+                  pdf.rect(0, 0, width, height, stroke=0, fill=1)
+                  pdf.setFillColorRGB(0, 0, 0)
+                  pdf.drawString(72, height - 100, f"PPTBridge PDF smoke {page + 1}")
+                  pdf.showPage()
+              pdf.save()
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -93,7 +99,7 @@ jobs:
           $project = Get-Content native-plugin/CMakeLists.txt -Raw
           if ($project -notmatch 'project\(pptbridge-obs-native VERSION ([\d.]+) ') { throw 'Cannot read PPTBridge version' }
           $version = $Matches[1]
-          powershell.exe -NoProfile -File native-plugin/scripts/make-windows-release.ps1 -Version $version -BuildDir (Join-Path $PWD 'build-win') -OutputDir (Join-Path $PWD 'packages') -PackageName "pptbridge-obs-unofficial-windows-x64-v$version-obs-32.2.2"
+          powershell.exe -NoProfile -File native-plugin/scripts/make-windows-release.ps1 -Version $version -BuildDir (Join-Path $PWD 'build-win') -OutputDir (Join-Path $PWD 'packages') -PackageName "pptbridge-obs-unofficial-windows-x64-v$version-aspectfix1-obs-32.2.2"
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
           $zip = Get-ChildItem -Path packages -Filter '*.zip' | Select-Object -First 1
           $checksum = Get-Content -LiteralPath ($zip.FullName + '.sha256') -Raw
@@ -117,7 +123,7 @@ jobs:
           Copy-Item -LiteralPath 'slides.pdf' -Destination $unicodePdf
           & $obsTestExe (Join-Path $env:OBS_RUNTIME $dll) (Join-Path $env:OBS_RUNTIME 'data/obs-plugins/pptbridge-obs') $unicodePdf
           if ($LASTEXITCODE -ne 0) { throw 'OBS module load or missing-file relink failed' }
-      - name: Test PDF navigation in portable OBS Studio
+      - name: Test native slide aspect, framing and PDF navigation in portable OBS Studio
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -144,8 +150,30 @@ jobs:
             }
             if (!$ready) { throw 'Portable OBS did not start its WebSocket server' }
             $pdf = Join-Path $env:RUNNER_TEMP ("PDF " + [char]0x010D + [char]0x017E + ".pdf")
-            node qa/obs-pdf-runtime-smoke.mjs $pdf
-            if ($LASTEXITCODE -ne 0) { throw 'Portable OBS PDF runtime smoke failed' }
+            node qa/obs-slide-aspect-runtime-smoke.mjs $pdf (Join-Path $PWD 'portrait.pdf') (Join-Path $PWD 'wide.pdf')
+            if ($LASTEXITCODE -ne 0) { throw 'Portable OBS aspect and PDF runtime smoke failed' }
+            @'
+          from PIL import Image
+          for filename, size in [
+              ("pdf-page-one.png", (640, 480)),
+              ("pdf-restored-aspect.png", (640, 480)),
+              ("pdf-portrait-aspect.png", (360, 480)),
+              ("pdf-widescreen-aspect.png", (640, 360)),
+          ]:
+              img = Image.open(filename).convert("RGB")
+              assert img.size == size, (filename, img.size, size)
+              w, h = size
+              edges = [(5, h//2), (w-6, h//2), (w//2, 5), (w//2, h-6)]
+              for point in edges:
+                  assert min(img.getpixel(point)) > 220, (filename, point, img.getpixel(point))
+              print(f"{filename}: white slide reaches all four source edges PASS")
+          img = Image.open("pdf-fixed-wide.png").convert("RGB")
+          assert max(img.getpixel((5, 180))) < 50, "fixed wide left padding missing"
+          assert max(img.getpixel((634, 180))) < 50, "fixed wide right padding missing"
+          assert min(img.getpixel((320, 180))) > 220, "fixed wide slide center not white"
+          print("Fixed 16:9 mode preserved deliberate letterboxing PASS")
+          '@ | python -
+            if ($LASTEXITCODE -ne 0) { throw 'Pixel-level edge padding acceptance failed' }
           } finally {
             if (!$process.HasExited) {
               [void]$process.CloseMainWindow()
@@ -161,16 +189,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $actual = git rev-parse HEAD
-          if ($actual -ne $env:UPSTREAM_REF) { throw 'Unexpected source revision' }
+          if ($actual -ne $env:SOURCE_REF) { throw 'Unexpected source revision' }
           git archive --format=zip --output="packages/pptbridge-corresponding-source.zip" HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Could not archive the corresponding source' }
           @(
             'Unofficial build from public upstream source; not an official paid installer.'
-            "Source: https://github.com/srdjankotarlic/pptbridge-sk-obs/commit/$actual"
+            "Source: https://github.com/$env:GITHUB_REPOSITORY/commit/$actual"
+            "Original upstream QA baseline: $env:BASE_UPSTREAM_REF"
             "Test runtime: OBS Studio $env:OBS_VERSION (Windows x64)"
             "OBS runtime zip SHA256: $env:OBS_SHA256"
             'OBS compatibility headers: 32.0.2 (upstream QA baseline).'
-            'CI checks: compile, PDF smoke, invalid PDF, ZIP hash, installation, OBS module load, PDF runtime navigation.'
+            'CI checks: compile, PDF smoke, invalid PDF, ZIP hash, installation, OBS module load, native source sizing, fixed canvas toggle, pixel edge coverage and PDF navigation.'
             'Desktop PowerPoint live mode requires a manual acceptance test on the actual production PC.'
             'Do not use an untested build during a live service.'
             'Upstream source and licenses are contained in pptbridge-corresponding-source.zip.'
@@ -178,11 +207,16 @@ jobs:
       - name: Upload installer, checksum and corresponding source
         uses: actions/upload-artifact@v4
         with:
-          name: PPTBridge-unofficial-OBS-32.2.2-Windows-x64
+          name: PPTBridge-unofficial-aspectfix1-OBS-32.2.2-Windows-x64
           path: |
             packages/pptbridge-obs-unofficial-*.zip
             packages/pptbridge-obs-unofficial-*.zip.sha256
             packages/pptbridge-corresponding-source.zip
             packages/BUILD-PROVENANCE.txt
+            pdf-page-one.png
+            pdf-fixed-wide.png
+            pdf-restored-aspect.png
+            pdf-portrait-aspect.png
+            pdf-widescreen-aspect.png
           if-no-files-found: error
           retention-days: 14

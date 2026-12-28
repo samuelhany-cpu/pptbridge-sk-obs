@@ -77,7 +77,9 @@ constexpr const char *kPresenterLiveControlHelp =
 constexpr const char *kLiveResizeHelp =
   "PowerPoint window resize:\n"
   "Lock OBS Output Size keeps a clean, correctly proportioned slide on the fixed PPTBridge canvas even if you resize the PowerPoint slideshow window.\n"
-  "PPTBridge automatically removes PowerPoint window chrome, scroll bars, and temporary letterboxing before fitting the slide in OBS.";
+  "Match Presentation Aspect sizes the audience source to the deck. Fixed 16:9 retains the previous broadcast canvas. "
+  "PPTBridge removes window chrome and letterboxing using the slideshow pane, or the centered client area if that pane cannot be located. "
+  "Use the optional live trim controls for any residual capture border.";
 
 constexpr const char *kAudioHelp =
   "Conference audio on Windows:\n"
@@ -312,6 +314,8 @@ struct LiveWindowTarget {
   int crop_top = 0;
   int crop_right = 0;
   int crop_bottom = 0;
+  int client_width = 0;
+  int client_height = 0;
 };
 
 struct HookedSourceState {
@@ -732,25 +736,40 @@ bool get_client_area_on_screen(HWND hwnd, POINT &origin, int &width, int &height
 
 void calculate_slide_content_crop(HWND slideshow, double slide_aspect_ratio, LiveWindowTarget &target)
 {
-  if (!slideshow || slide_aspect_ratio < 0.2 || slide_aspect_ratio > 10.0) {
-    return;
-  }
-
-  SlidePaneSearchContext search;
-  EnumChildWindows(slideshow, enum_powerpoint_slide_panes, reinterpret_cast<LPARAM>(&search));
-  if (!search.result) {
+  if (!slideshow || !std::isfinite(slide_aspect_ratio) ||
+      slide_aspect_ratio < 0.2 || slide_aspect_ratio > 10.0) {
     return;
   }
 
   POINT frame_origin = {};
-  POINT pane_origin = {};
   int frame_width = 0;
   int frame_height = 0;
-  int pane_width = 0;
-  int pane_height = 0;
-  if (!get_client_area_on_screen(slideshow, frame_origin, frame_width, frame_height) ||
-      !get_client_area_on_screen(search.result, pane_origin, pane_width, pane_height)) {
+  if (!get_client_area_on_screen(slideshow, frame_origin, frame_width, frame_height)) {
     return;
+  }
+  target.client_width = frame_width;
+  target.client_height = frame_height;
+
+  // Some PowerPoint versions do not expose PaneClassDC. Use the centered
+  // slideshow client area as a geometry fallback instead of capturing the
+  // entire letterboxed window.
+  POINT pane_origin = frame_origin;
+  int pane_width = frame_width;
+  int pane_height = frame_height;
+  SlidePaneSearchContext search;
+  EnumChildWindows(slideshow, enum_powerpoint_slide_panes, reinterpret_cast<LPARAM>(&search));
+  POINT child_origin = {};
+  int child_width = 0;
+  int child_height = 0;
+  if (search.result &&
+      get_client_area_on_screen(search.result, child_origin, child_width, child_height)) {
+    const int left = child_origin.x - frame_origin.x;
+    const int top = child_origin.y - frame_origin.y;
+    if (left >= 0 && top >= 0 && left < frame_width && top < frame_height) {
+      pane_origin = child_origin;
+      pane_width = child_width;
+      pane_height = child_height;
+    }
   }
 
   int pane_left = pane_origin.x - frame_origin.x;
@@ -1583,7 +1602,7 @@ void sync_live_capture_source(SourceContext *context)
   }
 
   const auto document_status = context->document->SnapshotStatus();
-  const auto target = find_powerpoint_window(
+  auto target = find_powerpoint_window(
     context->document->LiveWindowTitle(),
     context->document->Name(),
     context->document->Path(),
@@ -1592,6 +1611,19 @@ void sync_live_capture_source(SourceContext *context)
     document_status.live_window_top,
     document_status.live_window_width,
     document_status.live_window_height);
+  // Optional user-supplied trims are applied after the geometry crop, never
+  // beyond the usable client area. This handles small residual window borders.
+  if (target.hwnd && target.client_width > 0 && target.client_height > 0) {
+    std::lock_guard<std::mutex> lock(context->render_state_mutex);
+    target.crop_left += std::clamp(context->live_trim_left, 0,
+      std::max(0, target.client_width - target.crop_left - target.crop_right - 1));
+    target.crop_right += std::clamp(context->live_trim_right, 0,
+      std::max(0, target.client_width - target.crop_left - target.crop_right - 1));
+    target.crop_top += std::clamp(context->live_trim_top, 0,
+      std::max(0, target.client_height - target.crop_top - target.crop_bottom - 1));
+    target.crop_bottom += std::clamp(context->live_trim_bottom, 0,
+      std::max(0, target.client_height - target.crop_top - target.crop_bottom - 1));
+  }
   auto current_capture = snapshot_live_capture(context);
   if (!target.hwnd) {
     const bool keep_current = current_capture.source && !current_capture.window_title.empty();
@@ -2311,6 +2343,11 @@ std::string build_status_text(SourceContext *context)
   {
     std::lock_guard<std::mutex> lock(context->render_state_mutex);
     resize_mode = context->live_capture_resize_mode;
+    status << "Output canvas: " << context->width << " x " << context->height << "\n";
+    if (context->mode == ViewMode::Slide) {
+      status << "Slide output sizing: "
+             << (context->match_slide_aspect ? "Match Presentation Aspect" : "Fixed 16:9") << "\n";
+    }
   }
 
   status << "Presentation: " << context->document->Name() << "\n";
@@ -2877,11 +2914,43 @@ void add_operator_mode_properties(obs_properties_t *props, SourceContext *contex
 
 }  // namespace
 
+// Keep the audience source within the 1080p render budget while preserving
+// the true deck aspect. Presenter/confidence canvases are not changed.
+void update_slide_output_size(SourceContext *context)
+{
+  if (!context || context->mode != ViewMode::Slide) {
+    return;
+  }
+  const double aspect = context->document
+    ? context->document->SlideAspectRatio() : 16.0 / 9.0;
+  std::lock_guard<std::mutex> lock(context->render_state_mutex);
+  uint32_t width = 1920;
+  uint32_t height = 1080;
+  if (context->match_slide_aspect && std::isfinite(aspect) &&
+      aspect >= 0.2 && aspect <= 10.0) {
+    if (aspect >= 16.0 / 9.0) {
+      height = static_cast<uint32_t>(std::max(1l, std::lround(1920.0 / aspect)));
+    } else {
+      width = static_cast<uint32_t>(std::max(1l, std::lround(1080.0 * aspect)));
+    }
+  }
+  if (context->width != width || context->height != height) {
+    context->width = width;
+    context->height = height;
+    context->rendered_state_version = 0;
+  }
+}
+
 void source_defaults(obs_data_t *settings)
 {
   obs_data_set_default_string(settings, "pptx_path", "");
   obs_data_set_default_int(settings, "canvas_width", 1920);
   obs_data_set_default_int(settings, "canvas_height", 1080);
+  obs_data_set_default_string(settings, "slide_output_size_mode", "match_deck");
+  obs_data_set_default_int(settings, "live_trim_left", 0);
+  obs_data_set_default_int(settings, "live_trim_top", 0);
+  obs_data_set_default_int(settings, "live_trim_right", 0);
+  obs_data_set_default_int(settings, "live_trim_bottom", 0);
   obs_data_set_default_bool(settings, "use_live_powerpoint", true);
   obs_data_set_default_bool(settings, "auto_start_live_powerpoint", false);
   obs_data_set_default_bool(settings, "close_live_powerpoint_on_shutdown", true);
@@ -2923,6 +2992,13 @@ obs_properties_t *source_properties(SourceContext *context)
     "Presentations (*.ppt *.pptx *.pptm *.ppsx *.potx *.potm *.pdf);;PowerPoint (*.ppt *.pptx *.pptm *.ppsx *.potx *.potm);;PDF (*.pdf)",
     nullptr);
   add_operator_mode_properties(props, context);
+  if (context && context->mode == ViewMode::Slide) {
+    auto *size_mode = obs_properties_add_list(
+      props, "slide_output_size_mode", "Slide Output Size",
+      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+    obs_property_list_add_string(size_mode, "Match Presentation Aspect (no internal padding)", "match_deck");
+    obs_property_list_add_string(size_mode, "Fixed 1920 x 1080 (16:9 fit)", "fixed_16_9");
+  }
   if (context && context->mode == ViewMode::Presenter) {
     obs_properties_add_int(props, "canvas_width", "Canvas Width", 320, 7680, 1);
     obs_properties_add_int(props, "canvas_height", "Canvas Height", 240, 4320, 1);
@@ -2989,6 +3065,13 @@ obs_properties_t *source_properties(SourceContext *context)
         OBS_COMBO_FORMAT_STRING);
       obs_property_list_add_string(resize_mode, "Lock OBS Output Size", "lock_canvas");
       obs_property_list_add_string(resize_mode, "Follow PowerPoint Window Size", "fit_window");
+      auto *trim_props = obs_properties_create();
+      obs_properties_add_int_slider(trim_props, "live_trim_left", "Trim Left (px)", 0, 512, 1);
+      obs_properties_add_int_slider(trim_props, "live_trim_top", "Trim Top (px)", 0, 512, 1);
+      obs_properties_add_int_slider(trim_props, "live_trim_right", "Trim Right (px)", 0, 512, 1);
+      obs_properties_add_int_slider(trim_props, "live_trim_bottom", "Trim Bottom (px)", 0, 512, 1);
+      obs_properties_add_group(props, "live_trim_group", "Live Capture Edge Trim (optional)",
+        OBS_GROUP_NORMAL, trim_props);
       obs_properties_add_bool(props, "audio_enabled", "Enable PPTBridge Audio Output");
       obs_properties_add_bool(props, "use_live_app_audio", "Route PowerPoint App Audio Through OBS");
       obs_properties_add_bool(props, "auto_recover_live", "Auto Recover Live PowerPoint Session");
@@ -3136,8 +3219,18 @@ void source_update(SourceContext *context, obs_data_t *settings)
   context->audio_gain_db = audio_gain_db;
   {
     std::lock_guard<std::mutex> lock(context->render_state_mutex);
-    context->width = width;
-    context->height = height;
+    const std::string output_mode = obs_data_get_string(settings, "slide_output_size_mode");
+    context->match_slide_aspect = output_mode != "fixed_16_9";
+    // Do not reset a loaded deck's native dimensions just because another
+    // property (e.g. audio gain) was changed.
+    if (context->mode == ViewMode::Presenter || !context->match_slide_aspect || path_changed) {
+      context->width = width;
+      context->height = height;
+    }
+    context->live_trim_left = static_cast<int>(std::clamp<int64_t>(obs_data_get_int(settings, "live_trim_left"), 0, 512));
+    context->live_trim_top = static_cast<int>(std::clamp<int64_t>(obs_data_get_int(settings, "live_trim_top"), 0, 512));
+    context->live_trim_right = static_cast<int>(std::clamp<int64_t>(obs_data_get_int(settings, "live_trim_right"), 0, 512));
+    context->live_trim_bottom = static_cast<int>(std::clamp<int64_t>(obs_data_get_int(settings, "live_trim_bottom"), 0, 512));
     context->live_capture_resize_mode = live_capture_resize_mode;
     context->presenter_options = presenter_options;
   }
@@ -3205,6 +3298,7 @@ void source_update(SourceContext *context, obs_data_t *settings)
     context->rendered_state_version = 0;
     context->rendered_timer_second = 0;
   }
+  update_slide_output_size(context);
   context->last_live_sync_request = std::chrono::steady_clock::time_point::min();
 }
 
@@ -3212,6 +3306,7 @@ void source_tick(SourceContext *context)
 {
   if (context && context->document) {
     context->document->EnsureLoadingAsync();
+    update_slide_output_size(context);
     const bool source_visible = context->source && (obs_source_showing(context->source) || obs_source_active(context->source));
     if (source_visible) {
       Registry::Instance().SetActive(context->document);

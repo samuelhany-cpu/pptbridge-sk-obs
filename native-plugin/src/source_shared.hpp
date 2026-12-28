@@ -65,6 +65,11 @@ struct SourceContext {
   std::string properties_error;
   mutable std::mutex render_state_mutex;
   PresenterRenderOptions presenter_options;
+  bool match_slide_aspect = true;
+  int live_trim_left = 0;
+  int live_trim_top = 0;
+  int live_trim_right = 0;
+  int live_trim_bottom = 0;
   bool use_live_powerpoint = true;
   bool auto_start_live_powerpoint = false;
   bool close_live_powerpoint_on_shutdown = true;

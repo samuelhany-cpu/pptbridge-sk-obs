@@ -148,6 +148,9 @@ public:
   uint64_t PresentationSeconds() const;
   std::vector<EmbeddedMedia> CurrentMedia() const;
   PresentationStatus SnapshotStatus() const;
+#ifdef _WIN32
+  double SlideAspectRatio() const;
+#endif
   bool SetCueChecked(std::size_t index, bool checked);
   bool ToggleCueChecked(std::size_t index);
   void ClearCueChecks();

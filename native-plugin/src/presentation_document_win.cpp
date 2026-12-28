@@ -649,7 +649,8 @@ std::string CurrentFileStamp(const fs::path &path)
   const auto size = fs::file_size(path, ec);
   const auto timestamp = fs::last_write_time(path, ec).time_since_epoch().count();
   std::ostringstream stamp;
-  stamp << size << ":" << timestamp;
+  // Invalidate old Windows caches whose exported slide images used a fixed 16:9 size.
+  stamp << "native-aspect-v1:" << size << ":" << timestamp;
   return stamp.str();
 }
 
@@ -1770,12 +1771,6 @@ switch ($Mode) {
         $presentation = $app.Presentations.Open($PptxPath, $false, $false, $false)
         $ownsPresentation = $true
       }
-      $presentation.Export($slidesDir, "PNG", $Width, $Height)
-      $slideCount = [int]$presentation.Slides.Count
-      $exportedSlideFiles = @(Wait-PPTBridgeExportedImageFiles $slidesDir $slideCount)
-
-      Write-Output "OK"
-      Write-Output ("COUNT|{0}" -f $slideCount)
       $slideAspect = 0.0
       try {
         $slideWidth = [double]$presentation.PageSetup.SlideWidth
@@ -1784,6 +1779,24 @@ switch ($Mode) {
           $slideAspect = $slideWidth / $slideHeight
         }
       } catch {}
+      # Keep exported PNGs in the presentation's native aspect ratio, within the
+      # normal export budget. Otherwise the cached fallback can contain padding
+      # or a distorted slide even when the OBS source matches the deck.
+      $exportWidth = $Width
+      $exportHeight = $Height
+      if ($slideAspect -ge 0.2 -and $slideAspect -le 10.0) {
+        if ($slideAspect -ge ([double]$Width / $Height)) {
+          $exportHeight = [Math]::Max(1, [int][Math]::Round($Width / $slideAspect))
+        } else {
+          $exportWidth = [Math]::Max(1, [int][Math]::Round($Height * $slideAspect))
+        }
+      }
+      $presentation.Export($slidesDir, "PNG", $exportWidth, $exportHeight)
+      $slideCount = [int]$presentation.Slides.Count
+      $exportedSlideFiles = @(Wait-PPTBridgeExportedImageFiles $slidesDir $slideCount)
+
+      Write-Output "OK"
+      Write-Output ("COUNT|{0}" -f $slideCount)
       Write-Output ("ASPECT|" + $slideAspect.ToString("R", [Globalization.CultureInfo]::InvariantCulture))
       Write-Output ("MEDIA_SCAN|{0}" -f $(if ($SkipEmbeddedMedia) { "0" } else { "1" }))
 
@@ -3339,6 +3352,13 @@ std::vector<EmbeddedMedia> PresentationDocument::CurrentMedia() const
   }
 
   return impl_->media_by_slide[impl_->current_index];
+}
+
+// Cheap geometry query for video ticks; unlike SnapshotStatus this does not build a cue list.
+double PresentationDocument::SlideAspectRatio() const
+{
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->slide_aspect_ratio;
 }
 
 PresentationStatus PresentationDocument::SnapshotStatus() const
