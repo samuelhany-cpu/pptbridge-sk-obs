@@ -89,6 +89,7 @@ jobs:
           & $installer $invalid.FullName --no-pause
           if ($LASTEXITCODE -eq 0) { throw 'Invalid path accepted' }
           Write-Host 'Installer verification PASS'
+          $global:LASTEXITCODE = 0
       - name: Test native Morph GPU frames in OBS 32.2.2
         shell: pwsh
         run: |
