@@ -1,0 +1,123 @@
+name: Build Morph Scene - OBS 32.2.2 Windows x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'morph-transition/**'
+      - '.github/workflows/build-morph-scene.yml'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      OBS_VERSION: '32.2.2'
+      OBS_SHA256: '4d6e40e3ab155f56b30de517380566a206d74b63cdf5ad49aa596924768f97e1'
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Prepare OBS headers, runtime and import libraries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $obsRoot = Join-Path $env:RUNNER_TEMP 'obs runtime'
+          $archive = Join-Path $env:RUNNER_TEMP 'obs.zip'
+          curl.exe --fail --location --retry 3 --output $archive "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'OBS download failed' }
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne $env:OBS_SHA256) { throw 'Unexpected OBS archive checksum' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $obsRoot
+          $obsHeaders = Join-Path $env:RUNNER_TEMP 'obs-headers'
+          git clone --quiet --depth 1 --branch 32.0.2 https://github.com/obsproject/obs-studio.git $obsHeaders
+          if ($LASTEXITCODE -ne 0 -or (git -C $obsHeaders rev-parse HEAD) -ne 'c025f210d36ada93c6b9ef2affd0f671b34c9775') { throw 'Unexpected OBS header revision' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $msvc = Get-ChildItem -Directory (Join-Path $vs 'VC/Tools/MSVC') | Sort-Object Name -Descending | Select-Object -First 1
+          $msvcBin = Join-Path $msvc.FullName 'bin/Hostx64/x64'
+          $imports = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'obs-imports')
+          foreach ($module in @('obs')) {
+            $dll = Join-Path $obsRoot "bin/64bit/$module.dll"
+            $symbols = @(& (Join-Path $msvcBin 'dumpbin.exe') /EXPORTS $dll | ForEach-Object {
+              if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)') { $Matches[1] }
+            })
+            if ($LASTEXITCODE -ne 0 -or $symbols.Count -lt 10) { throw "Could not read exports from $dll" }
+            $def = Join-Path $imports "$module.def"
+            @("LIBRARY $module.dll", 'EXPORTS') + $symbols | Set-Content -LiteralPath $def -Encoding ascii
+            & (Join-Path $msvcBin 'lib.exe') /NOLOGO /MACHINE:X64 "/DEF:$def" "/OUT:$imports/$module.lib"
+            if ($LASTEXITCODE -ne 0) { throw "Could not create import library for $module" }
+          }
+          "OBS_RUNTIME=$obsRoot", "OBS_HEADERS=$obsHeaders", "OBS_IMPORTS=$imports" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Compile native transition and test programs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S morph-transition -B morph-build -A x64 "-DOBS_SOURCE_DIR=$env:OBS_HEADERS" "-DOBS_LIBRARY_DIR=$env:OBS_IMPORTS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build morph-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir morph-build -C Release --output-on-failure
+      - name: Package and test installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = New-Item -ItemType Directory -Path 'morph-package'
+          $plugins = New-Item -ItemType Directory -Path (Join-Path $package 'obs-plugins/64bit') -Force
+          $dll = Get-ChildItem -Recurse morph-build -Filter morph-scene.dll | Select-Object -First 1
+          if (!$dll) { throw 'Source build did not produce morph-scene.dll' }
+          Copy-Item $dll.FullName $plugins
+          Copy-Item morph-transition/INSTALL.cmd,morph-transition/README.md,morph-transition/LICENSE $package
+          $sourcePath = Join-Path $PWD 'morph-package/Morph-Scene-source.zip'
+          git archive --format=zip --prefix=morph-scene/ --output=$sourcePath HEAD:morph-transition
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          @(
+            "Source commit: $(git rev-parse HEAD)"
+            "Built against OBS 32.0.2 headers, verified on OBS $env:OBS_VERSION x64"
+            "Runtime SHA256: $env:OBS_SHA256"
+            "This is an independent GPL-2.0-or-later plugin, not Move Transition or PPTBridge."
+          ) | Set-Content (Join-Path $package 'BUILD.txt') -Encoding utf8
+          $installer = Join-Path $package 'INSTALL.cmd'
+          & $installer $env:OBS_RUNTIME --no-pause
+          if ($LASTEXITCODE -ne 0) { throw 'Initial installation failed' }
+          & $installer $env:OBS_RUNTIME --no-pause
+          if ($LASTEXITCODE -ne 0) { throw 'Repeat installation failed' }
+          $installed = Join-Path $env:OBS_RUNTIME 'obs-plugins/64bit/morph-scene.dll'
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash $dll.FullName).Hash) { throw 'DLL verification failed' }
+          $invalid = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'invalid OBS')
+          & $installer $invalid.FullName --no-pause
+          if ($LASTEXITCODE -eq 0) { throw 'Invalid path accepted' }
+          Write-Host 'Installer verification PASS'
+      - name: Test native Morph GPU frames in OBS 32.2.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Get-ChildItem -Recurse morph-build -Filter morph-obs-smoke.exe | Select-Object -First 1
+          $obsBin = Join-Path $env:OBS_RUNTIME 'bin/64bit'
+          $testExe = Join-Path $obsBin 'morph-obs-smoke.exe'
+          Copy-Item $binary.FullName $testExe
+          $plugin = Join-Path $env:OBS_RUNTIME 'obs-plugins/64bit/morph-scene.dll'
+          $data = New-Item -ItemType Directory -Path (Join-Path $env:OBS_RUNTIME 'data/obs-plugins/morph-scene') -Force
+          Push-Location $obsBin
+          try {
+            & $testExe $plugin $data.FullName
+            if ($LASTEXITCODE -ne 0) { throw 'Native Morph scene pixel test failed' }
+          } finally { Pop-Location }
+      - name: Create verified installer archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $PWD 'Morph-Scene-0.1.0-OBS-32.2.2-Windows-x64.zip'
+          Compress-Archive -Path 'morph-package/*' -DestinationPath $zip -Force
+          $sha = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          "$sha  $(Split-Path $zip -Leaf)" | Set-Content "$zip.sha256" -Encoding ascii
+      - name: Upload tested installer and corresponding source
+        uses: actions/upload-artifact@v4
+        with:
+          name: Morph-Scene-0.1.0-OBS-32.2.2-Windows-x64
+          path: |
+            Morph-Scene-0.1.0-OBS-32.2.2-Windows-x64.zip
+            Morph-Scene-0.1.0-OBS-32.2.2-Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
