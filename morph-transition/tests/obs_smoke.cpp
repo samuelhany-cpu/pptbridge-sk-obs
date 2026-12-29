@@ -127,11 +127,14 @@ bool run(const char *dll,const char *data) {
   report("first scene red",pa);report("midpoint moved red",pm);report("last scene red",pb);
   report("old position at midpoint",phantomA);report("new position at midpoint",phantomB);report("paired distinct-source midpoint",badge);
   std::printf("Manual transition progress %.3f\n",progress);
-  bool ok=started&&progress>.45f&&progress<.55f&&red(pa)&&red(pm)&&red(pb)&&black(phantomA)&&black(phantomB)&&purple(badge);
+  bool ok=started&&progress>.45f&&progress<.55f&&red(pa)&&red(pm)&&red(pb)&&black(phantomA)&&black(phantomB)&&purple(badge)&&red(pixel(middle,174,85))&&black(pixel(middle,184,85));
   std::printf("Native GPU Morph: registration, endpoints, interpolated movement and size, paired-source blend: %s\n",ok?"PASS":"FAIL");
-  obs_set_output_source(0,nullptr);obs_source_release(transition);
-  obs_scene_release(a);obs_scene_release(b);
-  for(auto *s:{background,square,old,next})obs_source_release(s);
+  obs_set_output_source(0,nullptr);
+  obs_transition_clear(transition);
+  obs_source_release(transition); wait();
+  obs_source_remove(obs_scene_get_source(a)); obs_source_remove(obs_scene_get_source(b));
+  obs_scene_release(a);obs_scene_release(b);wait();
+  for(auto *s:{background,square,old,next}) {obs_source_remove(s);obs_source_release(s);}
   wait();return ok;
 }
 }

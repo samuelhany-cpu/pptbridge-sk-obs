@@ -262,11 +262,18 @@ void render_pair(Transition &m,const SceneSnapshot &sa,const SceneSnapshot &sb,m
   if(std::abs(pose.w)<0.01f||std::abs(pose.h)<0.01f) return;
   morph::Crop ca=a?a->pose.crop:pose.crop,cb=b?b->pose.crop:pose.crop;
   if(same) ca=cb=pose.crop;
+  // OBS's gs_matrix_* convenience functions prepend transforms. Construct the
+  // local-to-scene matrix explicitly so translation isn't multiplied by scale.
+  const float radians=pose.rotation*morph::pi/180.0f;
+  const float c=std::cos(radians),s=std::sin(radians);
+  struct matrix4 transform;
+  vec4_set(&transform.x,pose.w*c,pose.w*s,0,0);
+  vec4_set(&transform.y,-pose.h*s,pose.h*c,0,0);
+  vec4_set(&transform.z,0,0,1,0);
+  vec4_set(&transform.t,pose.x-0.5f*(transform.x.x+transform.y.x),
+                       pose.y-0.5f*(transform.x.y+transform.y.y),0,1);
   gs_matrix_push();
-  gs_matrix_translate3f(-0.5f,-0.5f,0);
-  gs_matrix_scale3f(pose.w,pose.h,1);
-  gs_matrix_rotaa4f(0,0,1,pose.rotation*morph::pi/180.0f);
-  gs_matrix_translate3f(pose.x,pose.y,0);
+  gs_matrix_mul(&transform);
   draw(m,texture(m,a),texture(m,b),ca,cb,wa,wb,1,1);
   gs_matrix_pop();
 }
