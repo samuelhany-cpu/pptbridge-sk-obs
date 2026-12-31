@@ -4,6 +4,7 @@
 #include <obs-module.h>
 #include <graphics/matrix4.h>
 #include <graphics/vec4.h>
+#include <graphics/vec2.h>
 #include <util/bmem.h>
 #include "morph_core.hpp"
 #include <atomic>
@@ -76,11 +77,13 @@ struct Transition {
   gs_effect_t *effect = nullptr;
   gs_eparam_t *a=nullptr,*b=nullptr,*crop_a=nullptr,*crop_b=nullptr,*wa=nullptr,*wb=nullptr;
   std::atomic<int> curve{0};
-  std::atomic<bool> zoom{true};
+  std::atomic<int> entry_exit{0};
+  std::atomic<bool> duplicate_names{true};
   std::atomic<bool> explicit_pairs{true};
   std::unordered_map<obs_source_t*,gs_texrender_t*> cache;
   gs_texrender_t *order_a=nullptr,*order_b=nullptr;
   bool announced_fallback = false;
+  bool announced_plan = false;
   void clear() {
     for(auto &entry:cache) gs_texrender_destroy(entry.second);
     cache.clear();
@@ -93,7 +96,8 @@ struct Transition {
 const char *get_name(void *) { return "Morph Scene"; }
 void defaults(obs_data_t *d) {
   obs_data_set_default_int(d,"curve",0);
-  obs_data_set_default_bool(d,"zoom_unmatched",true);
+  obs_data_set_default_int(d,"entry_exit",0);
+  obs_data_set_default_bool(d,"duplicate_names",true);
   obs_data_set_default_bool(d,"explicit_pairs",true);
 }
 obs_properties_t *properties(void *) {
@@ -102,14 +106,22 @@ obs_properties_t *properties(void *) {
   obs_property_list_add_int(curve,"Morph (smooth start and stop)",0);
   obs_property_list_add_int(curve,"Linear",1);
   obs_property_list_add_int(curve,"Ease in / out",2);
-  obs_properties_add_bool(p,"zoom_unmatched","Subtle zoom on entering and leaving objects");
-  obs_properties_add_bool(p,"explicit_pairs","Pair different sources named Morph:key|label");
+  auto *motion=obs_properties_add_list(p,"entry_exit","New / removed objects",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+  obs_property_list_add_int(motion,"Travel via nearest edge",0);
+  obs_property_list_add_int(motion,"Fade only",1);
+  obs_property_list_add_int(motion,"Travel via left edge",2);
+  obs_property_list_add_int(motion,"Travel via right edge",3);
+  obs_property_list_add_int(motion,"Travel via top edge",4);
+  obs_property_list_add_int(motion,"Travel via bottom edge",5);
+  obs_properties_add_bool(p,"duplicate_names","Match unique numbered source copies");
+  obs_properties_add_bool(p,"explicit_pairs","Pair sources named !!key|label or Morph:key|label");
   return p;
 }
 void update(void *data,obs_data_t *settings) {
   auto *m=static_cast<Transition*>(data);
   m->curve.store(static_cast<int>(obs_data_get_int(settings,"curve")));
-  m->zoom.store(obs_data_get_bool(settings,"zoom_unmatched"));
+  m->entry_exit.store(static_cast<int>(obs_data_get_int(settings,"entry_exit")));
+  m->duplicate_names.store(obs_data_get_bool(settings,"duplicate_names"));
   m->explicit_pairs.store(obs_data_get_bool(settings,"explicit_pairs"));
 }
 void *create(obs_data_t *settings,obs_source_t *source) {
@@ -144,52 +156,118 @@ void destroy(void *data) {
   delete m;
 }
 
-// OBS exposes the already calculated draw transform. Convert its transformed
-// cropped rectangle into a center, signed size, angle, and normalized UV crop.
+// A group is a local coordinate system. Compose its affine transform into
+// each child so that sources can match across groups and ordinary scenes.
+struct Affine {
+  float xx=1,xy=0,yx=0,yy=1,tx=0,ty=0;
+  Affine then(const Affine &local) const {
+    return {xx*local.xx+yx*local.xy,xy*local.xx+yy*local.xy,
+            xx*local.yx+yx*local.yy,xy*local.yx+yy*local.yy,
+            xx*local.tx+yx*local.ty+tx,xy*local.tx+yy*local.ty+ty};
+  }
+};
+struct CollectContext { SceneSnapshot &out; Affine parent; int depth=0; uint32_t cx=0,cy=0; };
+bool collect(obs_scene_t *,obs_sceneitem_t *,void *);
+
+// The libobs draw transform is relative to the cropped image. Include
+// automatic crop-to-bounds in our UV rectangle, using public OBS bounds data.
+void apply_bounds_crop(obs_sceneitem_t *item,const matrix4 &mat,obs_sceneitem_crop &crop,
+                       uint32_t width,uint32_t height) {
+  if(!obs_sceneitem_get_bounds_crop(item)) return;
+  const auto mode=obs_sceneitem_get_bounds_type(item);
+  if(mode!=OBS_BOUNDS_SCALE_OUTER&&mode!=OBS_BOUNDS_SCALE_TO_WIDTH&&mode!=OBS_BOUNDS_SCALE_TO_HEIGHT) return;
+  vec2 bounds{};
+  obs_sceneitem_get_bounds(item,&bounds);
+  const float sx=std::hypot(mat.x.x,mat.x.y),sy=std::hypot(mat.y.x,mat.y.y);
+  if(sx<=0||sy<=0||bounds.x<=0||bounds.y<=0) return;
+  const float dx=(float(width)-crop.left-crop.right)*sx-bounds.x;
+  const float dy=(float(height)-crop.top-crop.bottom)*sy-bounds.y;
+  if(dx<=0.1f&&dy<=0.1f) return;
+  const bool x=dx>0.1f;
+  const float excess=(x?dx/sx:dy/sy);
+  const auto align=obs_sceneitem_get_bounds_alignment(item);
+  const auto start=x?OBS_ALIGN_LEFT:OBS_ALIGN_TOP,end=x?OBS_ALIGN_RIGHT:OBS_ALIGN_BOTTOM;
+  float a=align&start?0.0f:align&end?excess:excess*0.5f;
+  float b=excess-a;
+  const float r=obs_sceneitem_get_rot(item)*morph::pi/180.0f;
+  const bool flip=x?(mat.x.x*std::cos(r)+mat.x.y*std::sin(r)<0):
+                    (-mat.y.x*std::sin(r)+mat.y.y*std::cos(r)<0);
+  if(flip) std::swap(a,b);
+  if(x) {crop.left+=int(std::round(a));crop.right+=int(std::round(b));}
+  else {crop.top+=int(std::round(a));crop.bottom+=int(std::round(b));}
+}
+
 bool collect(obs_scene_t *,obs_sceneitem_t *item,void *context) {
-  auto &snapshot=*static_cast<SceneSnapshot*>(context);
+  auto &ctx=*static_cast<CollectContext*>(context);
+  auto &snapshot=ctx.out;
   if(!obs_sceneitem_visible(item)) return true;
   obs_source_t *source=obs_sceneitem_get_source(item);
   if(!source || !(obs_source_get_output_flags(source)&OBS_SOURCE_VIDEO)) return true;
   if(obs_sceneitem_get_blending_mode(item)!=OBS_BLEND_NORMAL ||
-     obs_sceneitem_get_blending_method(item)!=OBS_BLEND_METHOD_DEFAULT ||
-     obs_sceneitem_get_bounds_crop(item)) {
+     obs_sceneitem_get_blending_method(item)!=OBS_BLEND_METHOD_DEFAULT) {
     snapshot.supported=false; return false;
   }
   const uint32_t width=obs_source_get_width(source),height=obs_source_get_height(source);
-  if(!width||!height) { snapshot.supported=false; return false; }
-  if(width>8192||height>8192) { snapshot.supported=false; return false; }
-  if(snapshot.layers.size()>=96) { snapshot.supported=false; return false; }
-  const enum gs_color_space s=GS_CS_SRGB;
-  if(obs_source_get_color_space(source,1,&s)!=GS_CS_SRGB) {
+  // A video source without a frame yet would display nothing in OBS anyway.
+  if(!width||!height) return true;
+  if(width>8192||height>8192||snapshot.layers.size()>=128||ctx.depth>12) {
+    snapshot.supported=false; return false;
+  }
+  const enum gs_color_space space=GS_CS_SRGB;
+  if(obs_source_get_color_space(source,1,&space)!=GS_CS_SRGB) {
     snapshot.supported=false; return false;
   }
   obs_sceneitem_force_update_transform(item);
-  struct obs_sceneitem_crop crop{};
+  obs_sceneitem_crop crop{};
   obs_sceneitem_get_crop(item,&crop);
+  matrix4 mat;
+  obs_sceneitem_get_draw_transform(item,&mat);
+  apply_bounds_crop(item,mat,crop,width,height);
   const float cw=float(width)-float(crop.left)-float(crop.right);
   const float ch=float(height)-float(crop.top)-float(crop.bottom);
   if(cw<=0 || ch<=0 || crop.left<0 || crop.right<0 || crop.top<0 || crop.bottom<0) {
     snapshot.supported=false; return false;
   }
-  struct matrix4 mat;
-  obs_sceneitem_get_draw_transform(item,&mat);
-  const float rot=obs_sceneitem_get_rot(item), radians=rot*morph::pi/180.0f;
-  const float c=std::cos(radians),sine=std::sin(radians);
+  const Affine local{mat.x.x,mat.x.y,mat.y.x,mat.y.y,mat.t.x,mat.t.y};
+  const auto world=ctx.parent.then(local);
+  // Unfiltered and uncropped groups can expand into real child objects.
+  // Full-canvas nested scenes may also expand, since their clipping viewport
+  // is the same as this output; other nested scenes remain intact.
+  const bool uncropped=crop.left==0&&crop.right==0&&crop.top==0&&crop.bottom==0;
+  if(uncropped&&obs_source_filter_count(source)==0&&ctx.depth<12) {
+    auto *nested=obs_sceneitem_is_group(item)?obs_sceneitem_group_get_scene(item):obs_scene_from_source(source);
+    auto near=[](float a,float b){return std::abs(a-b)<0.01f;};
+    const bool full=width==ctx.cx&&height==ctx.cy&&near(world.xx,1)&&near(world.yy,1)&&
+      near(world.xy,0)&&near(world.yx,0)&&near(world.tx,0)&&near(world.ty,0);
+    if(nested&&(obs_sceneitem_is_group(item)||full)) {
+      CollectContext child{snapshot,world,ctx.depth+1,ctx.cx,ctx.cy};
+      obs_scene_enum_items(nested,collect,&child);
+      return snapshot.supported;
+    }
+  }
+  // Decompose the world transform into rotation, signed size and shear.
+  // Keep local flip signs, avoiding an artificial half-turn for mirrored sources.
+  const float rot=obs_sceneitem_get_rot(item)*morph::pi/180.0f;
+  const float sign=(local.xx*std::cos(rot)+local.xy*std::sin(rot))<0?-1.0f:1.0f;
+  const float length=std::hypot(world.xx,world.xy);
+  if(length<0.000001f) return true;
+  const float c=world.xx/length*sign,sine=world.xy/length*sign;
   morph::Pose pose;
-  pose.x=mat.t.x+0.5f*(mat.x.x*cw+mat.y.x*ch);
-  pose.y=mat.t.y+0.5f*(mat.x.y*cw+mat.y.y*ch);
-  pose.w=(mat.x.x*c+mat.x.y*sine)*cw;
-  pose.h=(-mat.y.x*sine+mat.y.y*c)*ch;
-  pose.rotation=rot;
+  pose.x=world.tx+0.5f*(world.xx*cw+world.yx*ch);
+  pose.y=world.ty+0.5f*(world.xy*cw+world.yy*ch);
+  pose.w=length*cw*sign;
+  pose.h=(-world.yx*sine+world.yy*c)*ch;
+  pose.shear=(world.yx*c+world.yy*sine)*ch;
+  pose.rotation=std::atan2(sine,c)*180.0f/morph::pi;
   pose.crop={float(crop.left)/width,float(crop.top)/height,cw/width,ch/height};
   if(!std::isfinite(pose.x)||!std::isfinite(pose.y)||!std::isfinite(pose.w)||
-     !std::isfinite(pose.h)||!std::isfinite(rot)||std::abs(pose.w)>65536||std::abs(pose.h)>65536) {
+     !std::isfinite(pose.h)||!std::isfinite(pose.rotation)||!std::isfinite(pose.shear)||
+     std::abs(pose.w)>65536||std::abs(pose.h)>65536||std::abs(pose.shear)>65536) {
     snapshot.supported=false; return false;
   }
   if(std::abs(pose.w)<0.01f||std::abs(pose.h)<0.01f) return true;
-  const char *uuid=obs_source_get_uuid(source),*name=obs_source_get_name(source);
-  snapshot.layers.push_back({obs_source_get_ref(source),{uuid?uuid:"",morph::key(name?name:"")},pose,width,height});
+  const char *uuid=obs_source_get_uuid(source),*name=obs_source_get_name(source),*type=obs_source_get_id(source);
+  snapshot.layers.push_back({obs_source_get_ref(source),{uuid?uuid:"",morph::key(name?name:""),name?name:"",type?type:""},pose,width,height});
   if(!snapshot.layers.back().source) { snapshot.layers.pop_back(); snapshot.supported=false; return false; }
   return true;
 }
@@ -197,7 +275,8 @@ void snapshot(obs_source_t *source,uint32_t cx,uint32_t cy,SceneSnapshot &out) {
   auto *scene=source?obs_scene_from_source(source):nullptr;
   if(!scene || obs_source_get_width(source)!=cx || obs_source_get_height(source)!=cy ||
      obs_source_filter_count(source)>0) { out.supported=false; return; }
-  obs_scene_enum_items(scene,collect,&out);
+  CollectContext context{out,{},0,cx,cy};
+  obs_scene_enum_items(scene,collect,&context);
 }
 
 // Capture each distinct, live source only once per frame. Texture allocations
@@ -249,26 +328,32 @@ void draw(Transition &m,gs_texture_t *a,gs_texture_t *b,const morph::Crop &ca,
   while(gs_effect_loop(m.effect,"MorphDraw")) gs_draw_sprite(nullptr,0,width,height);
   gs_enable_framebuffer_srgb(original);
 }
-void render_pair(Transition &m,const SceneSnapshot &sa,const SceneSnapshot &sb,morph::Pair p,float t) {
+void render_pair(Transition &m,const SceneSnapshot &sa,const SceneSnapshot &sb,morph::Pair p,float t,uint32_t cx,uint32_t cy) {
   const Layer *a=p.a>=0?&sa.layers[p.a]:nullptr,*b=p.b>=0?&sb.layers[p.b]:nullptr;
   const bool same=a&&b&&a->source==b->source;
   morph::Pose pose=a&&b?morph::interpolate(a->pose,b->pose,t):a?a->pose:b->pose;
   float wa=a?1.0f-t:0.0f,wb=b?t:0.0f;
   if(same) { wa=1; wb=0; }
-  if(m.zoom.load()&&(!a||!b)) {
-    const float scale=a?morph::lerp(1,0.90f,t):morph::lerp(0.90f,1,t);
-    pose.w*=scale; pose.h*=scale;
+  if(!a||!b) {
+    const int direction=m.entry_exit.load();
+    // Full-screen layers behave like backgrounds; avoid exposing black
+    // borders by sliding an entire background away from the canvas.
+    if(direction!=1&&!morph::covers_canvas(pose,float(cx),float(cy))) {
+      const auto outside=morph::offscreen(pose,float(cx),float(cy),direction);
+      pose=a?morph::interpolate(a->pose,outside,t):morph::interpolate(outside,b->pose,t);
+      // Crucial: preserve opacity while travelling, instead of a ghost dissolve.
+      wa=a?1.0f:0.0f; wb=b?1.0f:0.0f;
+    }
   }
   if(std::abs(pose.w)<0.01f||std::abs(pose.h)<0.01f) return;
   morph::Crop ca=a?a->pose.crop:pose.crop,cb=b?b->pose.crop:pose.crop;
   if(same) ca=cb=pose.crop;
   // OBS's gs_matrix_* convenience functions prepend transforms. Construct the
   // local-to-scene matrix explicitly so translation isn't multiplied by scale.
-  const float radians=pose.rotation*morph::pi/180.0f;
-  const float c=std::cos(radians),s=std::sin(radians);
+  const auto q=morph::axes(pose);
   struct matrix4 transform;
-  vec4_set(&transform.x,pose.w*c,pose.w*s,0,0);
-  vec4_set(&transform.y,-pose.h*s,pose.h*c,0,0);
+  vec4_set(&transform.x,q.xx,q.xy,0,0);
+  vec4_set(&transform.y,q.yx,q.yy,0,0);
   vec4_set(&transform.z,0,0,1,0);
   vec4_set(&transform.t,pose.x-0.5f*(transform.x.x+transform.y.x),
                        pose.y-0.5f*(transform.x.y+transform.y.y),0,1);
@@ -278,11 +363,11 @@ void render_pair(Transition &m,const SceneSnapshot &sa,const SceneSnapshot &sb,m
   gs_matrix_pop();
 }
 void render_order(Transition &m,const SceneSnapshot &a,const SceneSnapshot &b,
-                  const std::vector<morph::Pair> &pairs,float t) {
+                  const std::vector<morph::Pair> &pairs,float t,uint32_t cx,uint32_t cy) {
   gs_blend_state_push();
   gs_blend_function(GS_BLEND_ONE,GS_BLEND_INVSRCALPHA);
   const bool old=gs_set_linear_srgb(true);
-  for(auto p:pairs) render_pair(m,a,b,p,t);
+  for(auto p:pairs) render_pair(m,a,b,p,t,cx,cy);
   gs_set_linear_srgb(old); gs_blend_state_pop();
 }
 bool compose(Transition &m,gs_texrender_t *&rt,const SceneSnapshot &a,const SceneSnapshot &b,
@@ -294,7 +379,7 @@ bool compose(Transition &m,gs_texrender_t *&rt,const SceneSnapshot &a,const Scen
   struct vec4 clear{}; vec4_zero(&clear);
   gs_clear(GS_CLEAR_COLOR,&clear,0,0); gs_ortho(0,float(cx),0,float(cy),-100,100);
   gs_matrix_push(); gs_matrix_identity();
-  render_order(m,a,b,pairs,t);
+  render_order(m,a,b,pairs,t,cx,cy);
   gs_matrix_pop(); gs_texrender_end(rt);
   return gs_texrender_get_texture(rt)!=nullptr;
 }
@@ -317,7 +402,7 @@ void video_render(void *data,gs_effect_t *) {
   auto &m=*static_cast<Transition*>(data);
   const float raw=obs_transition_get_time(m.source);
   if(raw<=0 || raw>=1) {
-    m.clear(); m.announced_fallback=false;
+    m.clear(); m.announced_fallback=false; m.announced_plan=false;
     // Let libobs finish its transition state and signal completion at the end.
     obs_transition_video_render_direct(m.source,raw>=1?OBS_TRANSITION_SOURCE_B:OBS_TRANSITION_SOURCE_A);
     return;
@@ -336,9 +421,20 @@ void video_render(void *data,gs_effect_t *) {
   for(auto &l:a.layers) ai.push_back(l.identity);
   for(auto &l:b.layers) bi.push_back(l.identity);
   if(!m.explicit_pairs.load()) { for(auto &i:ai) i.pair_key.clear(); for(auto &i:bi) i.pair_key.clear(); }
-  const auto pairs=morph::match(ai,bi);
-  if(std::none_of(pairs.begin(),pairs.end(),[](auto p){ return p.a>=0&&p.b>=0; })) {
-    fallback(m,"no matching scene objects"); return;
+  auto pairs=morph::match(ai,bi,m.duplicate_names.load());
+  // Different lowest full-canvas backgrounds should blend *with each other*,
+  // not fade through black or travel out and reveal the empty canvas.
+  if(!a.layers.empty()&&!b.layers.empty()&&
+     morph::covers_canvas(a.layers.front().pose,float(cx),float(cy))&&
+     morph::covers_canvas(b.layers.front().pose,float(cx),float(cy))) {
+    auto old=std::find_if(pairs.begin(),pairs.end(),[](auto p){return p.a==0&&p.b<0;});
+    auto next=std::find_if(pairs.begin(),pairs.end(),[](auto p){return p.a<0&&p.b==0;});
+    if(old!=pairs.end()&&next!=pairs.end()) {old->b=0;pairs.erase(next);}
+  }
+  if(!m.announced_plan) {
+    const auto matched=std::count_if(pairs.begin(),pairs.end(),[](auto p){return p.a>=0&&p.b>=0;});
+    blog(LOG_INFO,"[Morph Scene] Object motion: %zu matched, %zu entering/leaving",size_t(matched),pairs.size()-size_t(matched));
+    m.announced_plan=true;
   }
   std::unordered_set<obs_source_t*> rendered;
   uint64_t pixels=0;
@@ -354,7 +450,7 @@ void video_render(void *data,gs_effect_t *) {
   const bool same_order=std::equal(first.begin(),first.end(),last.begin(),last.end(),
     [](auto x,auto y){return x.a==y.a&&x.b==y.b;});
   if(same_order) {
-    render_order(m,a,b,first,t);
+    render_order(m,a,b,first,t,cx,cy);
     return;
   }
   // In a changed stacking order, crossfade two compositing orders instead of
@@ -392,7 +488,7 @@ bool obs_module_load(void) {
   info.audio_render=audio_render;
   info.video_get_color_space=color_space;
   obs_register_source(&info);
-  blog(LOG_INFO,"[Morph Scene] Native scene transition loaded (0.1.0)");
+  blog(LOG_INFO,"[Morph Scene] Native scene transition loaded (0.2.0)");
   return true;
 }
 

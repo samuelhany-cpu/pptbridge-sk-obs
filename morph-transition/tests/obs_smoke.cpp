@@ -35,11 +35,11 @@ obs_source_t *solid(const char *n,uint32_t w,uint32_t h,float r,float g,float b)
   obs_data_set_double(d,"r",r); obs_data_set_double(d,"g",g); obs_data_set_double(d,"b",b);
   auto *s=obs_source_create("morph_qa_solid",n,d,nullptr); obs_data_release(d); return s;
 }
-void item(obs_scene_t *scene,obs_source_t *s,float x,float y,float scale=1) {
+obs_sceneitem_t *item(obs_scene_t *scene,obs_source_t *s,float x,float y,float scale=1) {
   auto *i=obs_scene_add(scene,s);
   struct vec2 pos,sz; vec2_set(&pos,x,y); vec2_set(&sz,scale,scale);
   obs_sceneitem_set_alignment(i,OBS_ALIGN_LEFT|OBS_ALIGN_TOP);
-  obs_sceneitem_set_pos(i,&pos); obs_sceneitem_set_scale(i,&sz);
+  obs_sceneitem_set_pos(i,&pos); obs_sceneitem_set_scale(i,&sz); return i;
 }
 struct Pixel { unsigned r,g,b,a; };
 std::vector<uint8_t> frame(obs_source_t *transition) {
@@ -75,10 +75,26 @@ Pixel pixel(const std::vector<uint8_t>& image,uint32_t x,uint32_t y) {
   auto *p=image.data()+4*(y*W+x); return {p[0],p[1],p[2],p[3]};
 }
 bool red(Pixel p){return p.r>180&&p.g<40&&p.b<40;}
+bool blue(Pixel p){return p.b>180&&p.r<40&&p.g<40&&p.a>180;}
+bool green(Pixel p){return p.g>180&&p.r<40&&p.b<40&&p.a>180;}
+bool white(Pixel p){return p.r>180&&p.g>180&&p.b>180&&p.a>180;}
 bool black(Pixel p){return p.r<40&&p.g<40&&p.b<40&&p.a>180;}
 bool purple(Pixel p){return p.r>90&&p.b>90&&p.g<40&&p.a>180;}
 void report(const char *n,Pixel p){std::printf("%s RGBA %u %u %u %u\n",n,p.r,p.g,p.b,p.a);}
 void wait(){std::this_thread::sleep_for(std::chrono::milliseconds(220));}
+struct Frames { std::vector<uint8_t> before,mid,after; bool started=false; };
+Frames frames(obs_source_t *tr,obs_scene_t *a,obs_scene_t *b) {
+  obs_transition_clear(tr);
+  obs_transition_set(tr,obs_scene_get_source(a)); wait();
+  Frames f; f.before=frame(tr);
+  f.started=obs_transition_start(tr,OBS_TRANSITION_MODE_MANUAL,1000,obs_scene_get_source(b));
+  obs_transition_set_manual_torque(tr,0,0);
+  obs_transition_set_manual_time(tr,.5f);wait();f.mid=frame(tr);
+  obs_transition_set_manual_time(tr,1);wait();f.after=frame(tr);
+  return f;
+}
+void clean_scene(obs_scene_t *s) {obs_source_remove(obs_scene_get_source(s));obs_scene_release(s);}
+void clean_source(obs_source_t *s) {obs_source_remove(s);obs_source_release(s);}
 std::string utf8(const fs::path &p){return p.u8string();}
 bool run(const char *dll,const char *data) {
   struct obs_video_info vi{};
@@ -129,12 +145,105 @@ bool run(const char *dll,const char *data) {
   std::printf("Manual transition progress %.3f\n",progress);
   bool ok=started&&progress>.45f&&progress<.55f&&red(pa)&&red(pm)&&red(pb)&&black(phantomA)&&black(phantomB)&&purple(badge)&&red(pixel(middle,174,85))&&black(pixel(middle,184,85));
   std::printf("Native GPU Morph: registration, endpoints, interpolated movement and size, paired-source blend: %s\n",ok?"PASS":"FAIL");
+  // Reference sequence: the plane starts outside the left edge while a title
+  // arrives from the right. Both remain fully opaque (no dissolve).
+  auto *fa=obs_scene_create("Flight A"),*fb=obs_scene_create("Flight B");
+  auto *bg_a=solid("Flight Background A",W,H,0,0,0);
+  auto *bg_b=solid("Flight Background B",W,H,0,0,0);
+  auto *plane=solid("Flight object",60,40,0,0,1);
+  auto *title=solid("Flight title",40,20,1,1,1);
+  auto *leaving=solid("Leaving object",40,20,1,0,0);
+  auto *incoming=solid("Incoming object",40,20,0,1,0);
+  item(fa,bg_a,0,0);item(fb,bg_b,0,0);
+  item(fa,plane,-80,60);item(fb,plane,100,60);
+  item(fa,title,340,15);item(fb,title,140,15);
+  item(fa,leaving,180,130);item(fb,incoming,80,130);
+  obs_data_t *settings=obs_data_create();
+  obs_data_set_int(settings,"entry_exit",2);
+  obs_source_update(transition,settings);obs_data_release(settings);
+  auto flight=frames(transition,fa,fb);
+  auto plane_mid=pixel(flight.mid,40,80),title_mid=pixel(flight.mid,260,25);
+  auto enter_mid=pixel(flight.mid,35,140),exit_mid=pixel(flight.mid,90,140);
+  report("off-canvas flight midpoint",plane_mid);report("opposite-edge title midpoint",title_mid);
+  report("unmatched entering opaque",enter_mid);report("unmatched leaving opaque",exit_mid);
+  const bool flight_ok=flight.started&&black(pixel(flight.before,40,80))&&blue(plane_mid)&&
+    black(pixel(flight.mid,130,80))&&blue(pixel(flight.after,130,80))&&white(title_mid)&&
+    green(enter_mid)&&red(exit_mid)&&black(pixel(flight.mid,190,140))&&
+    green(pixel(flight.after,100,140))&&black(pixel(flight.after,190,140));
+  std::printf("Reference-style off-canvas travel, opposite directions and opaque entry/exit: %s\n",flight_ok?"PASS":"FAIL");
+  ok=ok&&flight_ok;
+  // Reverse the exact same scene pair: offscreen exit must mirror entry.
+  auto reverse=frames(transition,fb,fa);
+  const bool reverse_ok=reverse.started&&blue(pixel(reverse.before,130,80))&&
+    blue(pixel(reverse.mid,40,80))&&black(pixel(reverse.after,130,80))&&white(pixel(reverse.mid,260,25));
+  std::printf("Reverse transition geometry: %s\n",reverse_ok?"PASS":"FAIL");ok=ok&&reverse_ok;
+
+  // Distinct scenes with *no shared source UUID*: unmatched objects travel,
+  // and independent full-screen backgrounds blend together without darkening.
+  auto *na=obs_scene_create("No Match A"),*nb=obs_scene_create("No Match B");
+  auto *bg_red=solid("Red canvas",W,H,1,0,0),*bg_blue=solid("Blue canvas",W,H,0,0,1);
+  auto *marker=solid("New marker",40,20,0,1,0);
+  item(na,bg_red,0,0);item(nb,bg_blue,0,0);item(nb,marker,80,130);
+  auto no_match=frames(transition,na,nb);
+  auto background_mid=pixel(no_match.mid,300,10),marker_mid=pixel(no_match.mid,35,140);
+  report("independent canvas blend",background_mid);report("no-match moving marker",marker_mid);
+  const bool no_match_ok=no_match.started&&purple(background_mid)&&green(marker_mid)&&red(pixel(no_match.before,300,10))&&blue(pixel(no_match.after,300,10));
+  std::printf("No common UUIDs: background blend plus actual object movement: %s\n",no_match_ok?"PASS":"FAIL");ok=ok&&no_match_ok;
+
+  // Groups and crop-to-bounds must not silently revert to a scene dissolve.
+  auto *ga=obs_scene_create("Group A"),*gb=obs_scene_create("Group B");
+  auto *shape=solid("Grouped shape",40,40,1,0,0);
+  auto *wide=solid("Bounded wide source",100,40,0,1,0);
+  item(ga,background,0,0);item(gb,background,0,0);
+  auto *child=item(ga,shape,20,20);
+  obs_sceneitem_t *children[]={child};
+  auto *group=obs_scene_insert_group(ga,"Test group",children,1);
+  item(gb,shape,220,20);
+  auto *wide_a=item(ga,wide,20,100),*wide_b=item(gb,wide,220,100);
+  vec2 bounds;vec2_set(&bounds,40,40);
+  for(auto *it:{wide_a,wide_b}) {
+    obs_sceneitem_set_bounds_type(it,OBS_BOUNDS_SCALE_OUTER);
+    obs_sceneitem_set_bounds_alignment(it,OBS_ALIGN_CENTER);
+    obs_sceneitem_set_bounds(it,&bounds);
+    obs_sceneitem_set_bounds_crop(it,true);
+  }
+  auto grouped=frames(transition,ga,gb);
+  auto group_mid=pixel(grouped.mid,140,40),crop_mid=pixel(grouped.mid,140,120);
+  report("group child midpoint",group_mid);report("bounded crop midpoint",crop_mid);
+  report("outside bounded crop midpoint",pixel(grouped.mid,175,120));
+  const bool group_ok=group&&grouped.started&&red(group_mid)&&green(crop_mid)&&
+    black(pixel(grouped.mid,40,40))&&black(pixel(grouped.mid,240,40))&&
+    black(pixel(grouped.mid,175,120))&&black(pixel(grouped.mid,40,120))&&green(pixel(grouped.after,240,120));
+  std::printf("Group expansion and crop-to-bounds: %s\n",group_ok?"PASS":"FAIL");ok=ok&&group_ok;
+
+  // Duplicate names are matched, not treated as independent entrances/exits.
+  auto *da=obs_scene_create("Duplicate A"),*db=obs_scene_create("Duplicate B");
+  auto *copy_a=solid("Copied object",40,40,1,0,0),*copy_b=solid("Copied object 2",40,40,1,0,0);
+  item(da,background,0,0);item(db,background,0,0);
+  item(da,copy_a,20,60);item(db,copy_b,220,60);
+  auto copies=frames(transition,da,db);
+  const bool dup_ok=copies.started&&red(pixel(copies.mid,140,80))&&black(pixel(copies.mid,40,80))&&black(pixel(copies.mid,240,80));
+  std::printf("Distinct duplicate source matching: %s\n",dup_ok?"PASS":"FAIL");ok=ok&&dup_ok;
+  auto *ra=obs_scene_create("Rotation A"),*rb=obs_scene_create("Rotation B");
+  auto *rotating=solid("Rotating rectangle",80,20,1,0,0);
+  item(ra,background,0,0);item(rb,background,0,0);
+  auto *r1=item(ra,rotating,160,90),*r2=item(rb,rotating,160,90);
+  for(auto *it:{r1,r2}) obs_sceneitem_set_alignment(it,OBS_ALIGN_CENTER);
+  obs_sceneitem_set_rot(r2,90);
+  auto rotation=frames(transition,ra,rb);
+  const bool rotate_ok=rotation.started&&red(pixel(rotation.before,190,90))&&
+    red(pixel(rotation.mid,180,110))&&black(pixel(rotation.mid,180,70))&&red(pixel(rotation.after,160,120));
+  report("45 degree midpoint inside",pixel(rotation.mid,180,110));
+  report("45 degree midpoint outside",pixel(rotation.mid,180,70));
+  std::printf("Continuous 2D rotation: %s\n",rotate_ok?"PASS":"FAIL");ok=ok&&rotate_ok;
   obs_set_output_source(0,nullptr);
   obs_transition_clear(transition);
   obs_source_release(transition); wait();
   obs_source_remove(obs_scene_get_source(a)); obs_source_remove(obs_scene_get_source(b));
   obs_scene_release(a);obs_scene_release(b);wait();
-  for(auto *s:{background,square,old,next}) {obs_source_remove(s);obs_source_release(s);}
+  for(auto *scene:{fa,fb,na,nb,ga,gb,da,db,ra,rb}) clean_scene(scene);
+  wait();
+  for(auto *s:{background,square,old,next,bg_a,bg_b,plane,title,leaving,incoming,bg_red,bg_blue,marker,shape,wide,copy_a,copy_b,rotating}) clean_source(s);
   wait();return ok;
 }
 }
